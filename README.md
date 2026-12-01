@@ -123,6 +123,44 @@ and services are plain SMS.
 | `ADB_DEVICE_SERIAL` | Serial from `adb devices`, needed only if several phones are connected | no |
 | `POLL_INTERVAL` | Seconds between checks of the phone, 2 to 300, default 10. A whole number outside that range is moved to the nearest end; anything else means 10. Either way you get a warning in the chat | no |
 | `TELEGRAM_PROXY` | HTTP proxy for Telegram, for example `http://127.0.0.1:10809`, where api.telegram.org is blocked | no |
+| `SECOND_BOT_TOKEN` | A second bot for the SMS of another SIM in the same phone, see [Two SIMs](#two-sims-a-second-bot-and-translation) | no |
+| `SECOND_BOT_SUB_IDS` | Comma-separated SIM subscription ids whose SMS go to the second bot | with `SECOND_BOT_TOKEN` |
+| `SECOND_BOT_CHAT_ID` | Chat for the second bot, default `TELEGRAM_CHAT_ID` | no |
+| `SECOND_BOT_LABEL` | Name of that SIM in fallback messages, for example `Cellfie` | no |
+| `SECOND_BOT_TRANSLATE_TO` | Translate the second bot's SMS into this language, for example `Russian` | no |
+| `ANTHROPIC_API_KEY` | Claude API key for the translation | with `SECOND_BOT_TRANSLATE_TO` |
+
+### Two SIMs: a second bot and translation
+
+A dual-SIM phone (for example a Pixel with a physical SIM and an eSIM) can
+send the SMS of one SIM to a separate bot. Every SMS row carries the
+subscription id of the SIM that received it; list the ids with
+
+```bash
+adb shell "su -c 'content query --uri content://sms/inbox --projection _id:address:sub_id'" | tail -5
+```
+
+and put the id of the second SIM into `SECOND_BOT_SUB_IDS`. An id stays the
+same while that SIM card stays in the phone; a new SIM or a re-downloaded
+eSIM gets a new id. SMS from any other SIM, and all missed calls, go to the
+main bot as before. The second bot only receives forwarded SMS; commands are
+answered by the main bot. Start the second bot once (send it `/start`) so
+it may write to you. If it cannot deliver an SMS, the SMS goes to the main
+bot with the label and the error in front, so nothing is lost.
+
+With `SECOND_BOT_TRANSLATE_TO` and `ANTHROPIC_API_KEY` set, each SMS for the
+second bot is translated with Claude (`claude-sonnet-5-5`) and the
+translation is added under the original text, marked with 🌐. The SMS text,
+including any codes in it, is sent to the Claude API. If the translation
+fails, the SMS is forwarded untranslated with the reason. Translation needs
+the `anthropic` package (Python 3.10+); install it into a virtual environment next to
+`sim_proxy.py`, which `install.sh` then uses for the service:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install anthropic
+./install.sh
+```
 
 ## Managing the service
 

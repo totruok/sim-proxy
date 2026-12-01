@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import sim_proxy as sp  # noqa: E402
 
 # Module attributes the tests replace, restored after each test.
-PATCHED = ("adb_cmd", "device_state", "send_telegram", "send_telegram_curl",
+PATCHED = ("adb_cmd", "device_state", "send_telegram", "send_second_bot", "translate",
+           "send_telegram_curl",
            "get_telegram_updates", "phone_tick", "SCRIPT_DIR", "STATE_DIR",
            "STATE_FILE", "time")
 ORIGINALS = {name: getattr(sp, name) for name in PATCHED}
@@ -58,9 +59,10 @@ class FakePhone:
         self.commands = []
         self.sent_box = []
 
-    def add_sms(self, _id, body, date=None, address="+447700900999"):
+    def add_sms(self, _id, body, date=None, address="+447700900999", sub_id=None):
         self.now_ms += 1000
-        self.sms.append({"_id": _id, "date": date or self.now_ms, "address": address, "body": body})
+        self.sms.append({"_id": _id, "date": date or self.now_ms, "address": address,
+                         "sub_id": sub_id, "body": body})
 
     def add_call(self, _id, type_=3, number="+447700900888", presentation=1, date=None):
         self.now_ms += 1000
@@ -155,6 +157,13 @@ class Base(unittest.TestCase):
         sp.adb_cmd = self.p.adb_cmd
         sp.device_state = lambda: self.p.state
         sp.send_telegram = self.fake_send
+        self.second = []
+        self.second_error = None
+        sp.send_second_bot = self.fake_second_send
+        self.translated = []
+        self.translation = "перевод"
+        sp.translate = self.fake_translate
+        sp.translations.clear()
         sp.send_telegram_curl = self.curl.append
         self.clock = sp.time = FakeTime()
         self.handlers = list(sp.logger.handlers)
@@ -187,6 +196,18 @@ class Base(unittest.TestCase):
                 raise err
         self.sent.append(text)
         return {"ok": True}
+
+    def fake_second_send(self, text):
+        if self.second_error:
+            raise self.second_error
+        self.second.append(text)
+        return {"ok": True}
+
+    def fake_translate(self, text):
+        self.translated.append(text)
+        if isinstance(self.translation, Exception):
+            raise self.translation
+        return self.translation
 
     def forwarded(self):
         return [m for m in self.sent if m.startswith(("\U0001f4e9 SMS", "\U0001f4de Missed"))]
@@ -317,6 +338,84 @@ class Watermark(Base):
         sp.STATE_FILE.write_text("{not json")
         with self.assertRaises(sp.StateError):
             sp.load_state()
+
+
+class SecondBot(Base):
+    def setUp(self):
+        super().setUp()
+        sp.CONFIG.update({"SECOND_BOT_TOKEN": "456:def", "SECOND_BOT_CHAT_ID": "42",
+                          "SECOND_BOT_SUB_IDS": {"3"}, "SECOND_BOT_LABEL": "Cellfie",
+                          "SECOND_BOT_TRANSLATE_TO": "Russian", "TRANSLATE": False})
+        sp.phone_tick()  # baseline
+        self.sent.clear()
+
+    def test_sms_go_to_the_bot_of_their_sim(self):
+        self.p.add_sms(1, "georgian", sub_id=3)
+        self.p.add_sms(2, "russian", sub_id=4)
+        self.p.add_sms(3, "unknown sim")
+        sp.phone_tick()
+        self.assertEqual(len(self.second), 1)
+        self.assertIn("georgian", self.second[0])
+        self.assertEqual([m.split("\n")[1] for m in self.forwarded()],
+                         ["russian", "unknown sim"])
+        self.assertEqual(sp.STATE["sms"]["last_id"], 3)
+
+    def test_failing_second_bot_falls_back_to_the_main_bot(self):
+        self.second_error = sp.TelegramError("HTTP 403 bot was blocked")
+        self.p.add_sms(1, "georgian", sub_id=3)
+        sp.phone_tick()
+        self.assertEqual(self.second, [])
+        self.assertTrue(self.sent[0].startswith("[Cellfie; second bot failed: HTTP 403"))
+        self.assertIn("georgian", self.sent[0])
+        self.assertEqual(sp.STATE["sms"]["last_id"], 1)
+
+    def test_both_bots_down_keeps_the_sms_for_the_next_poll(self):
+        self.second_error = sp.TelegramError("timeout")
+        self.telegram_error = sp.TelegramError("timeout")
+        self.p.add_sms(1, "georgian", sub_id=3)
+        sp.phone_tick()
+        self.assertEqual(sp.STATE["sms"]["last_id"], 0)
+        self.second_error = self.telegram_error = None
+        self.clock.sleep(sp.CONFIG["POLL_INTERVAL"] + 1)
+        sp.phone_tick()
+        self.assertIn("georgian", self.second[0])
+
+    def test_translation_is_added_under_the_text(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.p.add_sms(1, "1234 kods vada gasdis 5 wuTSi", sub_id=3)
+        self.p.add_sms(2, "привет", sub_id=4)
+        sp.phone_tick()
+        self.assertEqual(self.translated, ["1234 kods vada gasdis 5 wuTSi"])
+        lines = self.second[0].split("\n")
+        self.assertEqual(lines[1:3], ["1234 kods vada gasdis 5 wuTSi", "\U0001f310 перевод"])
+        self.assertEqual(sp.translations, {})
+
+    def test_failed_translation_still_forwards(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.translation = sp.TranslationError("the model declined")
+        self.p.add_sms(1, "gamarjoba", sub_id=3)
+        sp.phone_tick()
+        self.assertIn("gamarjoba", self.second[0])
+        self.assertIn("translation failed: the model declined", self.second[0])
+
+    def test_unchanged_translation_is_not_repeated(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.translation = "уже по-русски"
+        self.p.add_sms(1, "уже по-русски", sub_id=3)
+        sp.phone_tick()
+        self.assertNotIn("\U0001f310", self.second[0])
+
+    def test_retry_does_not_translate_twice(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.second_error = sp.TelegramError("timeout")
+        self.telegram_error = sp.TelegramError("timeout")
+        self.p.add_sms(1, "gamarjoba", sub_id=3)
+        sp.phone_tick()
+        self.second_error = self.telegram_error = None
+        self.clock.sleep(sp.CONFIG["POLL_INTERVAL"] + 1)
+        sp.phone_tick()
+        self.assertEqual(self.translated, ["gamarjoba"])
+        self.assertIn("\U0001f310 перевод", self.second[0])
 
 
 class Telegram(Base):
@@ -681,6 +780,26 @@ class Config(Base):
         self.assertEqual(sp.load_config()["POLL_INTERVAL"], 10)
         env.write_text("TELEGRAM_BOT_TOKEN=1:a\nTELEGRAM_CHAT_ID=1\n")
         self.assertEqual(sp.load_config()["POLL_INTERVAL"], 10)
+
+    def test_second_bot_from_env_file(self):
+        env = Path(self.tmp.name) / ".env"
+        sp.SCRIPT_DIR = Path(self.tmp.name)
+        env.write_text("TELEGRAM_BOT_TOKEN=1:a\nTELEGRAM_CHAT_ID=7\n"
+                       "SECOND_BOT_TOKEN=2:b\nSECOND_BOT_SUB_IDS=3, 5,x\n")
+        c = sp.load_config()
+        self.assertEqual(c["SECOND_BOT_SUB_IDS"], {"3", "5"})
+        self.assertEqual(c["SECOND_BOT_CHAT_ID"], "7")
+        self.assertTrue(any("x" in w for w in c["WARNINGS"]))
+        self.assertFalse(c["TRANSLATE"])
+
+    def test_translation_needs_a_key(self):
+        env = Path(self.tmp.name) / ".env"
+        sp.SCRIPT_DIR = Path(self.tmp.name)
+        env.write_text("TELEGRAM_BOT_TOKEN=1:a\nTELEGRAM_CHAT_ID=7\nSECOND_BOT_TOKEN=2:b\n"
+                       "SECOND_BOT_SUB_IDS=3\nSECOND_BOT_TRANSLATE_TO=Russian\n")
+        c = sp.load_config()
+        self.assertFalse(c["TRANSLATE"])
+        self.assertTrue(any("SECOND_BOT_TRANSLATE_TO" in w for w in c["WARNINGS"]))
 
     def test_proxy_from_env_file(self):
         env = Path(self.tmp.name) / ".env"

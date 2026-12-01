@@ -204,7 +204,12 @@ fi
 ok ".env saved"
 
 # --- Autostart ---
-PYTHON3=$(command -v python3)
+# A .venv next to the script (optional, for SMS translation) runs the service.
+if [ -x "$SCRIPT_DIR/.venv/bin/python3" ]; then
+    PYTHON3="$SCRIPT_DIR/.venv/bin/python3"
+else
+    PYTHON3=$(command -v python3)
+fi
 MAIN_SCRIPT="$SCRIPT_DIR/sim_proxy.py"
 SERVICE_PATH_VALUE="$ADB_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
