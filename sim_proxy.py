@@ -613,7 +613,9 @@ def translate(text):
     response = translator.beta.messages.create(
         model=TRANSLATE_MODEL,
         max_tokens=8000,
-        output_config={"effort": "low"},
+        # "low" misreads Georgian written in Latin letters; "high" gets it
+        # right in a few seconds.
+        output_config={"effort": "high"},
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         system=TRANSLATE_SYSTEM.format(language=CONFIG["SECOND_BOT_TRANSLATE_TO"]),
