@@ -128,6 +128,7 @@ and services are plain SMS.
 | `SECOND_BOT_CHAT_ID` | Chat for the second bot, default `TELEGRAM_CHAT_ID` | no |
 | `SECOND_BOT_LABEL` | Name of that SIM in fallback messages, for example `Cellfie` | no |
 | `SECOND_BOT_TRANSLATE_TO` | Translate the second bot's SMS into this language, for example `Russian` | no |
+| `SECOND_BOT_TRANSLATE_FROM` | Translate only SMS in this language, for example `Georgian`; the rest (English, say) arrive as they are. Default: everything not already in the target language | no |
 | `ANTHROPIC_API_KEY` | Claude API key for the translation | with `SECOND_BOT_TRANSLATE_TO` |
 
 ### Two SIMs: a second bot and translation
@@ -150,7 +151,9 @@ bot with the label and the error in front, so nothing is lost.
 
 With `SECOND_BOT_TRANSLATE_TO` and `ANTHROPIC_API_KEY` set, each SMS for the
 second bot is translated with Claude (`claude-sonnet-5-5`) and the
-translation is added under the original text, marked with 🌐. The SMS text,
+translation is added under the original text, marked with 🌐. With
+`SECOND_BOT_TRANSLATE_FROM` only SMS in that language are translated, also
+when written in Latin letters. The SMS text,
 including any codes in it, is sent to the Claude API. If the translation
 fails, the SMS is forwarded untranslated with the reason. Translation needs
 the `anthropic` package (Python 3.10+); install it into a virtual environment next to

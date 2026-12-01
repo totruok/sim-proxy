@@ -12,6 +12,7 @@ import shlex
 import sys
 import tempfile
 import time as real_time
+import types
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import sim_proxy as sp  # noqa: E402
 
 # Module attributes the tests replace, restored after each test.
 PATCHED = ("adb_cmd", "device_state", "send_telegram", "send_second_bot", "translate",
+           "translator",
            "send_telegram_curl",
            "get_telegram_updates", "phone_tick", "SCRIPT_DIR", "STATE_DIR",
            "STATE_FILE", "time")
@@ -404,6 +406,35 @@ class SecondBot(Base):
         self.p.add_sms(1, "уже по-русски", sub_id=3)
         sp.phone_tick()
         self.assertNotIn("\U0001f310", self.second[0])
+
+    def test_skipped_translation_adds_nothing(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.translation = None
+        self.p.add_sms(1, "Your code is 1234", sub_id=3)
+        sp.phone_tick()
+        self.assertNotIn("\U0001f310", self.second[0])
+        self.assertIn("Your code is 1234", self.second[0])
+
+    def test_translate_only_from_the_named_language(self):
+        calls = []
+
+        def create(**kw):
+            calls.append(kw)
+            return types.SimpleNamespace(
+                stop_reason="end_turn",
+                content=[types.SimpleNamespace(type="text", text=self.answer)])
+        sp.translator = types.SimpleNamespace(
+            beta=types.SimpleNamespace(messages=types.SimpleNamespace(create=create)))
+        sp.CONFIG["SECOND_BOT_TRANSLATE_FROM"] = "Georgian"
+        self.answer = sp.TRANSLATE_SKIP
+        self.assertIsNone(ORIGINALS["translate"]("Your code is 1234"))
+        self.assertIn("only an SMS with text in Georgian", calls[0]["system"])
+        self.assertIn("Russian", calls[0]["system"])
+        self.answer = "код 1234"
+        self.assertEqual(ORIGINALS["translate"]("kodi 1234"), "код 1234")
+        del sp.CONFIG["SECOND_BOT_TRANSLATE_FROM"]
+        ORIGINALS["translate"]("hola")
+        self.assertIn("already in Russian", calls[-1]["system"])
 
     def test_retry_does_not_translate_twice(self):
         sp.CONFIG["TRANSLATE"] = True
