@@ -52,7 +52,8 @@ class FakePhone:
     def __init__(self):
         self.sms = []
         self.calls = []
-        self.siminfo = [{"sim_id": 0, "number": "+447700900123"}]
+        self.siminfo = [{"_id": 1, "sim_id": 0, "icc_id": "8944000000000000001",
+                         "number": "+447700900123", "display_name": "EE"}]
         self.state = "device"
         self.booted = True
         self.now_ms = 1_760_000_000_000
@@ -68,10 +69,12 @@ class FakePhone:
         self.sms.append({"_id": _id, "date": date or self.now_ms, "address": address,
                          "sub_id": sub_id, "body": body})
 
-    def add_call(self, _id, type_=3, number="+447700900888", presentation=1, date=None):
+    def add_call(self, _id, type_=3, number="+447700900888", presentation=1, date=None,
+                 account=None):
         self.now_ms += 1000
         self.calls.append({"_id": _id, "date": date or self.now_ms, "type": type_,
-                           "duration": 0, "presentation": presentation, "number": number})
+                           "duration": 0, "presentation": presentation,
+                           "subscription_id": account, "number": number})
 
     def table(self, uri):
         return {"content://sms/inbox": self.sms, "content://call_log/calls": self.calls,
@@ -90,6 +93,8 @@ class FakePhone:
             expr = re.sub(r"\bAND\b", " and ", expr)
             expr = re.sub(r"\bOR\b", " or ", expr)
             expr = re.sub(r"\bIN\b", " in ", expr)
+            expr = re.sub(r"\bIS NULL\b", " is None", expr)
+            expr = re.sub(r"\bNOT\b", " not ", expr)
             rows = [r for r in rows if eval(expr, {}, dict(r))]
         cols = opts["--projection"].split(":")
         if not rows:
@@ -450,9 +455,11 @@ class SecondBot(Base):
         sp.process_second_bot_commands()
 
     def dual_sim(self):
-        self.p.siminfo = [{"_id": 3, "sim_id": 0, "number": None},
-                          {"_id": 4, "sim_id": 1, "number": None},
-                          {"_id": 1, "sim_id": -1, "number": None}]
+        self.p.siminfo = [{"_id": 3, "sim_id": 0, "icc_id": "8999504240000000001",
+                           "number": None, "display_name": "Cellfie"},
+                          {"_id": 4, "sim_id": 1, "icc_id": "8970162100000000002",
+                           "number": "+79990000000", "display_name": "T-Mobile"},
+                          {"_id": 1, "sim_id": -1, "number": None, "display_name": "Old"}]
         self.p.props = {"gsm.operator.alpha": "beeline,T-Mobile", "gsm.network.type": "LTE,LTE",
                         "gsm.operator.isroaming": "true,false"}
 
@@ -466,14 +473,54 @@ class SecondBot(Base):
         self.second_cmd("/status")
         r = self.second[-1]
         self.assertIn("Status: Cellfie", r)
-        self.assertIn("SIM 1: beeline, LTE, roaming (-110 dBm, weak)", r)
+        self.assertIn("SIM 1 Cellfie: beeline, LTE, roaming (-110 dBm, weak)", r)
         self.assertNotIn("T-Mobile", r)
         self.assertEqual(self.sent, [], "nothing goes to the main bot")
+
+    def test_main_status_is_about_its_own_sim(self):
+        self.dual_sim()
+        sp.handle_status()
+        r = self.sent[-1]
+        self.assertIn("SIM 2 T-Mobile: T-Mobile, LTE (-90 dBm, good)", r)
+        self.assertIn("Number: +79990000000", r)
+        self.assertNotIn("beeline", r)
+        self.assertNotIn("Cellfie", r)
+
+    def test_missed_calls_go_to_the_bot_of_their_sim(self):
+        self.dual_sim()
+        self.p.add_call(1, type_=3, number="+995555000001", account="3")
+        self.p.add_call(2, type_=3, number="+79990000001", account="4")
+        self.p.add_call(3, type_=3, number="+995555000003", account="8999504240000000001")
+        sp.phone_tick()
+        self.assertEqual(len(self.second), 2)
+        self.assertIn("+995555000001", self.second[0])
+        self.assertIn("+995555000003", self.second[1], "an ICCID account maps to its SIM")
+        self.assertEqual(len(self.forwarded()), 1)
+        self.assertIn("+79990000001", self.forwarded()[0])
+        self.assertEqual(self.translated, [], "calls are not translated")
+
+    def test_each_bot_lists_only_its_sms_and_calls(self):
+        self.dual_sim()
+        self.p.add_sms(1, "cellfie sms", sub_id=3)
+        self.p.add_sms(2, "tmobile sms", sub_id=4)
+        self.p.add_sms(3, "sms without sim")
+        self.p.add_call(4, type_=1, number="+995555000004", account="3")
+        self.p.add_call(5, type_=1, number="+79990000005", account="4")
+        sp.handle_inbox("")
+        self.assertIn("tmobile sms", self.sent[-1])
+        self.assertIn("sms without sim", self.sent[-1])
+        self.assertNotIn("cellfie sms", self.sent[-1])
+        sp.handle_calls("")
+        self.assertIn("+79990000005", self.sent[-1])
+        self.assertNotIn("+995555000004", self.sent[-1])
+        self.second_cmd("/calls")
+        self.assertIn("+995555000004", self.second[-1])
+        self.assertNotIn("+79990000005", self.second[-1])
 
     def test_second_status_without_its_sim(self):
         self.p.siminfo = [{"_id": 3, "sim_id": -1, "number": None}]
         self.second_cmd("/status")
-        self.assertIn("Cellfie SIM: not in the phone", self.second[-1])
+        self.assertIn("SIM: none in the phone", self.second[-1])
 
     def test_second_inbox_shows_only_its_sim_translated(self):
         sp.CONFIG["TRANSLATE"] = True
@@ -765,13 +812,16 @@ class PhoneHealth(Base):
         sp.phone_tick()
         r = self.sent[0]
         self.assertIn("Number: +447700900123", r)
-        self.assertIn("Signal: LTE (-97 dBm, fair)", r)
-        self.assertIn("Operator: EE", r)
+        self.assertIn("SIM 1 EE: EE, LTE (-97 dBm, fair)", r)
         self.assertIn("SMS access: ok", r)
 
     def test_number_not_stored_and_old_sim_ignored(self):
-        self.p.siminfo = [{"sim_id": -1, "number": "+447000000000"}, {"sim_id": 0, "number": None}]
-        self.assertIsNone(sp.get_sim_number())
+        self.p.siminfo = [{"_id": 1, "sim_id": -1, "number": "+447000000000"},
+                          {"_id": 2, "sim_id": 0, "number": None, "display_name": "EE"}]
+        self.assertEqual([(s["sub"], s["number"]) for s in sp.phone_sims()], [("2", "")])
+        sp.handle_status()
+        self.assertIn("Number: not stored on the SIM", self.sent[-1])
+        self.assertNotIn("+447000000000", self.sent[-1])
 
 
 class Calls(Base):

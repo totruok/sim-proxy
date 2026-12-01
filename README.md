@@ -58,7 +58,7 @@ and services are plain SMS.
 
 | Command | What it does |
 |---|---|
-| `/status` | Model, SIM number, battery, operator, signal, phone uptime |
+| `/status` | Model, battery, and for each SIM: network, roaming, signal and number; phone uptime |
 | `/sms +447700900123 text` | Send an SMS from the phone and report whether it went out |
 | `/inbox [N]` | Last N SMS (default 5, up to 20) |
 | `/calls [N]` | Last N calls (default 5, up to 20) |
@@ -143,11 +143,11 @@ adb shell "su -c 'content query --uri content://sms/inbox --projection _id:addre
 
 and put the id of the second SIM into `SECOND_BOT_SUB_IDS`. An id stays the
 same while that SIM card stays in the phone; a new SIM or a re-downloaded
-eSIM gets a new id. SMS from any other SIM, and all missed calls, go to the
-main bot as before. The second bot answers `/status` (network, roaming and
-signal of its SIM), `/inbox [N]` (the last SMS of its SIM, translated when
-translation is on) and `/help`; sending SMS, USSD, the call log and reboot
-stay in the main bot. Start the second bot once (send it `/start`) so
+eSIM gets a new id. SMS and missed calls of that SIM go to the second bot,
+those of any other SIM to the main bot. Each bot's `/status`, `/inbox` and
+`/calls` show only its own SIMs; `/status` lists each SIM with its network,
+roaming, signal and number. Sending SMS, USSD and reboot are in the main bot
+and use the phone's default SIM. Start the second bot once (send it `/start`) so
 it may write to you. If it cannot deliver an SMS, the SMS goes to the main
 bot with the label and the error in front, so nothing is lost.
 

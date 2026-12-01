@@ -382,8 +382,8 @@ def get_sms(row_id):
 
 
 def get_call(row_id):
-    return query_row(CALLS_URI, row_id,
-                     ["_id", "date", "type", "duration", "presentation", "number"])
+    return query_row(CALLS_URI, row_id, ["_id", "date", "type", "duration", "presentation",
+                                         "subscription_id", "number"])
 
 
 def with_filter(kind, condition=None):
@@ -578,10 +578,23 @@ def send_telegram_curl(text):
         logger.warning("Telegram curl fallback failed: %s", type(e).__name__)
 
 
+def record_sub(kind, record):
+    """The subscription id of the SIM an SMS or call came in on, "" if unknown."""
+    if kind == "sms":
+        return clean(record.get("sub_id"))
+    account = clean(record.get("subscription_id"))
+    if len(account) > 9:  # older Android names the SIM by its ICCID
+        try:
+            return next((sim["sub"] for sim in phone_sims() if sim["icc"] == account), "")
+        except PhoneError:
+            return ""
+    return account
+
+
 def goes_to_second_bot(kind, record):
-    if kind != "sms" or not CONFIG.get("SECOND_BOT_TOKEN"):
+    if not CONFIG.get("SECOND_BOT_TOKEN"):
         return False
-    return clean(record.get("sub_id")) in CONFIG.get("SECOND_BOT_SUB_IDS", ())
+    return is_second_sub(record_sub(kind, record))
 
 
 TRANSLATE_MODEL = "claude-sonnet-5-5"
@@ -686,7 +699,7 @@ def forward(kind, record):
     if not goes_to_second_bot(kind, record):
         send_long(FORMAT[kind](record))
         return
-    if CONFIG.get("TRANSLATE"):
+    if kind == "sms" and CONFIG.get("TRANSLATE"):
         text = format_sms(record, translation_for(record))
     else:
         text = FORMAT[kind](record)
@@ -935,13 +948,23 @@ def format_missed_call(record):
 # Device info
 # ---------------------------------------------------------------------------
 
-def getprop(name):
+def getprop_slots(name):
+    """A property as a list: dual-SIM phones list one value per slot."""
     try:
-        values = adb_cmd(["shell", "getprop", name], quiet=True).strip().split(",")
+        out = adb_cmd(["shell", "getprop", name], quiet=True).strip()
     except PhoneError:
-        return ""
-    # Dual-SIM phones list one value per slot.
-    return next((v.strip() for v in values if v.strip()), "")
+        return []
+    return [v.strip() for v in out.split(",")]
+
+
+def getprop(name):
+    return next((v for v in getprop_slots(name) if v), "")
+
+
+def slot_prop(name, slot):
+    """A per-SIM property for the SIM in one slot."""
+    values = getprop_slots(name)
+    return values[slot] if 0 <= slot < len(values) else ""
 
 
 def get_battery():
@@ -991,23 +1014,49 @@ def get_signal(slot=None):
     return f"{rsrp} dBm, {quality}"
 
 
-SIMINFO_ROW = re.compile(r"^Row: \d+ sim_id=(-?\d+), number=(.*)$")
+SIMINFO_URI = "content://telephony/siminfo"
+SIMINFO_ROW = re.compile(
+    r"^Row: \d+ _id=(\d+), sim_id=(-?\d+), icc_id=(.*?), number=(.*?), display_name=(.*)$")
 
 
-def get_sim_number():
-    """The number stored on the inserted SIM, or None. Many SIMs store none."""
-    try:
-        out = adb_shell("content query --uri content://telephony/siminfo "
-                        "--projection sim_id:number", quiet=True)
-    except PhoneError:
-        return None
+def phone_sims():
+    """The SIMs in the phone, by slot: dicts with sub (subscription id),
+    slot, icc, number and name. SIMs seen before but not in the phone now
+    (sim_id -1) are left out."""
+    out = adb_shell(f"content query --uri {SIMINFO_URI} "
+                    "--projection _id:sim_id:icc_id:number:display_name", quiet=True)
+    sims = []
     for line in out.splitlines():
         m = SIMINFO_ROW.match(line.strip())
-        # sim_id is the slot index, -1 for SIMs that were seen before but
-        # are not in the phone now.
-        if m and int(m.group(1)) >= 0 and clean(m.group(2)).strip():
-            return clean(m.group(2)).strip()
-    return None
+        if m and int(m.group(2)) >= 0:
+            sims.append({"sub": m.group(1), "slot": int(m.group(2)),
+                         "icc": clean(m.group(3)).strip(),
+                         "number": clean(m.group(4)).strip(),
+                         "name": clean(m.group(5)).strip()})
+    return sorted(sims, key=lambda sim: sim["slot"])
+
+
+def is_second_sub(sub):
+    return bool(CONFIG.get("SECOND_BOT_TOKEN")) and sub in CONFIG.get("SECOND_BOT_SUB_IDS", ())
+
+
+def bot_sims(second=False):
+    """The SIMs in the phone that belong to the main or to the second bot."""
+    return [sim for sim in phone_sims() if is_second_sub(sim["sub"]) == second]
+
+
+def sim_line(sim):
+    slot = sim["slot"]
+    details = [slot_prop("gsm.operator.alpha", slot) or "no network"]
+    network = slot_prop("gsm.network.type", slot)
+    if network and network != "Unknown":
+        details.append(network)
+    if slot_prop("gsm.operator.isroaming", slot) == "true":
+        details.append("roaming")
+    signal = get_signal(slot)
+    name = f" {sim['name']}" if sim["name"] else ""
+    return (f"\U0001f4f6 SIM {slot + 1}{name}: " + ", ".join(details)
+            + (f" ({signal})" if signal else ""))
 
 
 def get_phone_uptime():
@@ -1017,23 +1066,29 @@ def get_phone_uptime():
         return None
 
 
-def device_report(title, extra=()):
+def device_report(title, extra=(), second=False):
+    """The phone and the SIMs of one bot: the main bot's, or the second's."""
     try:
         query_numbers(SMS_URI, ["_id"], "_id<0")
         access = "ok"
     except PhoneError as e:
         access = f"FAILED ({e})"
-    network = getprop("gsm.network.type") or "no network"
-    signal = get_signal()
     lines = [
         title,
         f"\U0001f4f1 Device: {getprop('ro.product.model') or 'unknown'}",
-        f"\U0001f4de Number: {get_sim_number() or 'not stored on the SIM'}",
         f"\U0001f50b Battery: {get_battery()}%",
-        f"\U0001f4f6 Operator: {getprop('gsm.operator.alpha') or 'none'}",
-        f"\U0001f4e1 Signal: {network}" + (f" ({signal})" if signal else ""),
-        f"✉️ SMS access: {access}",
     ]
+    try:
+        sims = bot_sims(second)
+        if not sims:
+            lines.append("\U0001f4f6 SIM: none in the phone")
+    except PhoneError as e:
+        sims = []
+        lines.append(f"\U0001f4f6 SIM: the SIM list cannot be read ({e})")
+    for sim in sims:
+        lines.append(sim_line(sim))
+        lines.append(f"\U0001f4de Number: {sim['number'] or 'not stored on the SIM'}")
+    lines.append(f"✉️ SMS access: {access}")
     return "\n".join(lines + list(extra))
 
 
@@ -1055,15 +1110,22 @@ def require_phone(reply=None):
     return False
 
 
-def handle_status():
-    if not require_phone():
+def bot_replies(second):
+    """(send short, send long) for the main or the second bot."""
+    return (second_send_safe, send_second_long) if second else (send_telegram, send_long)
+
+
+def handle_status(second=False):
+    reply, reply_long = bot_replies(second)
+    if not require_phone(reply):
         return
     uptime = get_phone_uptime()
     extra = [
         f"⏱ Phone uptime: {format_duration(uptime) if uptime is not None else 'unknown'}",
         f"⏱ sim-proxy running for: {format_duration(time.time() - start_time)}",
     ]
-    send_telegram(device_report("\U0001f4ca Status", extra))
+    title = f"\U0001f4ca Status: {CONFIG['SECOND_BOT_LABEL']}" if second else "\U0001f4ca Status"
+    reply_long(device_report(title, extra, second=second))
 
 
 # Message.Sms.TYPE_*: where an outgoing SMS ended up.
@@ -1209,35 +1271,42 @@ CALL_TYPES = {
 }
 
 
-def handle_calls(args):
-    if not require_phone():
+def handle_calls(args, second=False):
+    reply, reply_long = bot_replies(second)
+    if not require_phone(reply):
         return
-    rows = [get_call(i) for i, _ in latest(CALLS_URI, list_count(args))]
-    rows = [r for r in rows if r]
+    found = latest(CALLS_URI, list_count(args), bot_filter("calls", second))
+    rows = [r for r in (get_call(i) for i, _ in found) if r]
     if not rows:
-        send_telegram("Call log is empty")
+        reply("Call log is empty")
         return
     lines = [f"\U0001f4de Last {len(rows)} calls:"]
     for r in rows:
         kind = CALL_TYPES.get(r["type"], f"Call type {r['type']}")
         lines.append(f"\n{kind} {caller(r)}\n"
                      f"\U0001f550 {format_time(r['date'])} ({clean(r['duration']) or 0}s)")
-    send_long("\n".join(lines))
+    reply_long("\n".join(lines))
 
 
-def handle_inbox(args):
-    if not require_phone():
+def handle_inbox(args, second=False):
+    reply, reply_long = bot_replies(second)
+    if not require_phone(reply):
         return
-    rows = [get_sms(i) for i, _ in latest(SMS_URI, list_count(args))]
-    rows = [r for r in rows if r]
+    found = latest(SMS_URI, list_count(args), bot_filter("sms", second))
+    rows = [r for r in (get_sms(i) for i, _ in found) if r]
     if not rows:
-        send_telegram("Inbox is empty")
+        reply("Inbox is empty")
         return
     lines = [f"\U0001f4e9 Last {len(rows)} SMS:"]
     for r in rows:
+        body = clean(r["body"])
         lines.append(f"\n{clean(r['address']) or 'unknown sender'} "
-                     f"({format_time(r['date'])}):\n{clean(r['body'])}")
-    send_long("\n".join(lines))
+                     f"({format_time(r['date'])}):\n{body}")
+        if second and CONFIG.get("TRANSLATE"):
+            translation = translation_line(body, r["_id"])
+            if translation:
+                lines.append(f"\U0001f310 {translation}")
+    reply_long("\n".join(lines))
 
 
 def handle_help():
@@ -1249,15 +1318,14 @@ def handle_help():
         f"/calls [N] - last N calls (default 5, up to {MAX_LIST_ITEMS})\n"
         "/ussd *100# - USSD request\n"
         "/reboot - reboot the phone"
+        + (f"\nSMS and calls of the {CONFIG['SECOND_BOT_LABEL']} SIM are in its own bot."
+           if CONFIG.get("SECOND_BOT_TOKEN") and CONFIG.get("SECOND_BOT_SUB_IDS") else "")
     )
 
 
 # ---------------------------------------------------------------------------
 # Second bot commands: about its own SIM only
 # ---------------------------------------------------------------------------
-
-SIMINFO_URI = "content://telephony/siminfo"
-
 
 def send_second_long(text):
     for chunk in split_message(text):
@@ -1271,21 +1339,37 @@ def second_send_safe(text):
         logger.warning("Second bot reply not sent: %s", e)
 
 
-def sub_ids_where(column):
-    """SQL for "column is one of the second bot's SIM ids"."""
-    return " OR ".join(f"{column}={int(s)}" for s in sorted(CONFIG["SECOND_BOT_SUB_IDS"], key=int))
+def second_rows_where(kind):
+    """SQL matching the SMS or calls of the second bot's SIMs. The call log
+    names a SIM by its phone account id: the subscription id on current
+    Android, the ICCID on older versions."""
+    subs = sorted(CONFIG["SECOND_BOT_SUB_IDS"], key=int)
+    if kind == "sms":
+        return " OR ".join(f"sub_id={int(sub)}" for sub in subs)
+    accounts = list(subs)
+    try:
+        accounts += [sim["icc"] for sim in phone_sims()
+                     if sim["sub"] in CONFIG["SECOND_BOT_SUB_IDS"] and sim["icc"]]
+    except PhoneError:
+        pass
+    return " OR ".join(f"subscription_id='{a}'" for a in accounts
+                       if re.fullmatch(r"[0-9A-Fa-f]+", a))
 
 
-def slot_prop(name, slot):
-    """A per-SIM property ("beeline,T-Mobile") for one slot."""
-    values = getprop(name).split(",")
-    return values[slot].strip() if 0 <= slot < len(values) else ""
+def bot_filter(kind, second):
+    """SQL for the SMS or calls one bot shows, None for all of them."""
+    if not CONFIG.get("SECOND_BOT_TOKEN") or not CONFIG.get("SECOND_BOT_SUB_IDS"):
+        return "_id<0" if second else None
+    column = "sub_id" if kind == "sms" else "subscription_id"
+    mine = second_rows_where(kind)
+    return f"({mine})" if second else f"({column} IS NULL OR NOT ({mine}))"
 
 
 def handle_second_command(cmd, args):
     handlers = {
-        "/status": lambda: handle_second_status(),
-        "/inbox": lambda: handle_second_inbox(args),
+        "/status": lambda: handle_status(second=True),
+        "/inbox": lambda: handle_inbox(args, second=True),
+        "/calls": lambda: handle_calls(args, second=True),
         "/help": lambda: handle_second_help(),
         "/start": lambda: handle_second_help(),
     }
@@ -1296,59 +1380,13 @@ def handle_second_command(cmd, args):
         second_send_safe(f"Unknown command: {cmd}\nSee /help")
 
 
-def handle_second_status():
-    if not require_phone(second_send_safe):
-        return
-    label = CONFIG["SECOND_BOT_LABEL"]
-    lines = [f"\U0001f4ca Status: {label}",
-             f"\U0001f4f1 Device: {getprop('ro.product.model') or 'unknown'}",
-             f"\U0001f50b Battery: {get_battery()}%"]
-    slots = []
-    if CONFIG["SECOND_BOT_SUB_IDS"]:
-        rows = query_numbers(SIMINFO_URI, ["_id", "sim_id"], sub_ids_where("_id"))
-        slots = [slot for _, slot in rows if slot >= 0]
-    if not slots:
-        lines.append(f"\U0001f4f6 {label} SIM: not in the phone")
-    for slot in slots:
-        details = [slot_prop("gsm.operator.alpha", slot) or "no network",
-                   slot_prop("gsm.network.type", slot)]
-        if slot_prop("gsm.operator.isroaming", slot) == "true":
-            details.append("roaming")
-        signal = get_signal(slot)
-        lines.append(f"\U0001f4f6 SIM {slot + 1}: " + ", ".join(d for d in details if d)
-                     + (f" ({signal})" if signal else ""))
-    lines.append(f"\u23f1 sim-proxy running for: {format_duration(time.time() - start_time)}")
-    send_second_long("\n".join(lines))
-
-
-def handle_second_inbox(args):
-    if not require_phone(second_send_safe):
-        return
-    if not CONFIG["SECOND_BOT_SUB_IDS"]:
-        second_send_safe("No SIM is set for this bot (SECOND_BOT_SUB_IDS)")
-        return
-    found = latest(SMS_URI, list_count(args), sub_ids_where("sub_id"))
-    rows = [r for r in (get_sms(i) for i, _ in found) if r]
-    if not rows:
-        second_send_safe("Inbox is empty")
-        return
-    lines = [f"\U0001f4e9 Last {len(rows)} SMS:"]
-    for r in rows:
-        body = clean(r["body"])
-        lines.append(f"\n{clean(r['address']) or 'unknown sender'} "
-                     f"({format_time(r['date'])}):\n{body}")
-        translation = translation_line(body, r["_id"]) if CONFIG.get("TRANSLATE") else None
-        if translation:
-            lines.append(f"\U0001f310 {translation}")
-    send_second_long("\n".join(lines))
-
-
 def handle_second_help():
     second_send_safe(
         f"\U0001f4cb Commands for {CONFIG['SECOND_BOT_LABEL']}:\n"
         "/status - network and signal of this SIM\n"
         f"/inbox [N] - last N SMS of this SIM (default 5, up to {MAX_LIST_ITEMS})\n"
-        "Sending SMS, USSD, the call log and reboot are in the main bot."
+        f"/calls [N] - last N calls of this SIM (default 5, up to {MAX_LIST_ITEMS})\n"
+        "Sending SMS, USSD and reboot are in the main bot."
     )
 
 
