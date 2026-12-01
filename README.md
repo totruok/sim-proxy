@@ -58,7 +58,7 @@ and services are plain SMS.
 
 | Command | What it does |
 |---|---|
-| `/status` | Model, battery, and for each SIM: network, roaming, signal and number; phone uptime |
+| `/status` | Model, battery, and for each SIM: network, roaming, signal and number (from the SIM, or from `SIM_NUMBERS`); phone uptime |
 | `/sms +447700900123 text` | Send an SMS from the phone and report whether it went out |
 | `/inbox [N]` | Last N SMS (default 5, up to 20) |
 | `/calls [N]` | Last N calls (default 5, up to 20) |
@@ -123,6 +123,7 @@ and services are plain SMS.
 | `ADB_DEVICE_SERIAL` | Serial from `adb devices`, needed only if several phones are connected | no |
 | `POLL_INTERVAL` | Seconds between checks of the phone, 2 to 300, default 10. A whole number outside that range is moved to the nearest end; anything else means 10. Either way you get a warning in the chat | no |
 | `TELEGRAM_PROXY` | HTTP proxy for Telegram, for example `http://127.0.0.1:10809`, where api.telegram.org is blocked | no |
+| `SIM_NUMBERS` | Numbers of SIMs that do not store their own (most eSIMs and many SIMs), as `subid:+number` pairs, for example `4:+447700900123,3:+995555000000`; `/status` shows them. The subscription id of each SIM: see [Two SIMs](#two-sims-a-second-bot-and-translation) | no |
 | `SECOND_BOT_TOKEN` | A second bot for the SMS of another SIM in the same phone, see [Two SIMs](#two-sims-a-second-bot-and-translation) | no |
 | `SECOND_BOT_SUB_IDS` | Comma-separated SIM subscription ids whose SMS go to the second bot | with `SECOND_BOT_TOKEN` |
 | `SECOND_BOT_CHAT_ID` | Chat for the second bot, default `TELEGRAM_CHAT_ID` | no |

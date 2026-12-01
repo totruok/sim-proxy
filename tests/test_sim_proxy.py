@@ -477,6 +477,14 @@ class SecondBot(Base):
         self.assertNotIn("T-Mobile", r)
         self.assertEqual(self.sent, [], "nothing goes to the main bot")
 
+    def test_numbers_from_the_config_when_the_sim_has_none(self):
+        self.dual_sim()
+        sp.CONFIG["SIM_NUMBERS"] = {"3": "+995 555 000 000", "4": "+7 999 111 22 33"}
+        sp.handle_status()
+        self.assertIn("Number: +79990000000", self.sent[-1], "a number on the SIM wins")
+        self.second_cmd("/status")
+        self.assertIn("Number: +995 555 000 000", self.second[-1])
+
     def test_main_status_is_about_its_own_sim(self):
         self.dual_sim()
         sp.handle_status()
@@ -954,6 +962,15 @@ class Config(Base):
         c = sp.load_config()
         self.assertFalse(c["TRANSLATE"])
         self.assertTrue(any("SECOND_BOT_TRANSLATE_TO" in w for w in c["WARNINGS"]))
+
+    def test_sim_numbers_from_env_file(self):
+        env = Path(self.tmp.name) / ".env"
+        sp.SCRIPT_DIR = Path(self.tmp.name)
+        env.write_text("TELEGRAM_BOT_TOKEN=1:a\nTELEGRAM_CHAT_ID=7\n"
+                       "SIM_NUMBERS=4:+7 999 111-22-33, 3:+995555000000,x:+1,5:abc\n")
+        c = sp.load_config()
+        self.assertEqual(c["SIM_NUMBERS"], {"4": "+7 999 111-22-33", "3": "+995555000000"})
+        self.assertTrue(any("x:+1" in w and "5:abc" in w for w in c["WARNINGS"]))
 
     def test_proxy_from_env_file(self):
         env = Path(self.tmp.name) / ".env"

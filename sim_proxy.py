@@ -153,6 +153,25 @@ def load_config():
                 "all SMS still go to the main bot")
     config["SECOND_BOT_LABEL"] = config.get("SECOND_BOT_LABEL") or "second SIM"
 
+    # Numbers of SIMs that do not store their own (most eSIMs, many SIMs):
+    # "subid:+number" pairs, shown by /status.
+    numbers, bad = {}, []
+    for item in (config.get("SIM_NUMBERS") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        sub, _, number = item.partition(":")
+        sub, number = sub.strip(), number.strip()
+        if sub.isdigit() and re.fullmatch(r"\+?\d{3,15}", re.sub(r"[\s()-]", "", number)):
+            numbers[sub] = number
+        else:
+            bad.append(item)
+    config["SIM_NUMBERS"] = numbers
+    if bad:
+        config["WARNINGS"].append(
+            f"SIM_NUMBERS entries not understood: {', '.join(bad)}; "
+            "write them as subid:+number, for example 4:+447700900123")
+
     # Optional translation of the SMS that go to the second bot.
     config["TRANSLATE"] = False
     language = config.get("SECOND_BOT_TRANSLATE_TO")
@@ -1087,7 +1106,8 @@ def device_report(title, extra=(), second=False):
         lines.append(f"\U0001f4f6 SIM: the SIM list cannot be read ({e})")
     for sim in sims:
         lines.append(sim_line(sim))
-        lines.append(f"\U0001f4de Number: {sim['number'] or 'not stored on the SIM'}")
+        number = sim["number"] or CONFIG.get("SIM_NUMBERS", {}).get(sim["sub"])
+        lines.append(f"\U0001f4de Number: {number or 'not stored on the SIM, see SIM_NUMBERS'}")
     lines.append(f"✉️ SMS access: {access}")
     return "\n".join(lines + list(extra))
 
