@@ -144,8 +144,10 @@ adb shell "su -c 'content query --uri content://sms/inbox --projection _id:addre
 and put the id of the second SIM into `SECOND_BOT_SUB_IDS`. An id stays the
 same while that SIM card stays in the phone; a new SIM or a re-downloaded
 eSIM gets a new id. SMS from any other SIM, and all missed calls, go to the
-main bot as before. The second bot only receives forwarded SMS; commands are
-answered by the main bot. Start the second bot once (send it `/start`) so
+main bot as before. The second bot answers `/status` (network, roaming and
+signal of its SIM), `/inbox [N]` (the last SMS of its SIM, translated when
+translation is on) and `/help`; sending SMS, USSD, the call log and reboot
+stay in the main bot. Start the second bot once (send it `/start`) so
 it may write to you. If it cannot deliver an SMS, the SMS goes to the main
 bot with the label and the error in front, so nothing is lost.
 

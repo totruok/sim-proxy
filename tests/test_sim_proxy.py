@@ -21,7 +21,7 @@ import sim_proxy as sp  # noqa: E402
 
 # Module attributes the tests replace, restored after each test.
 PATCHED = ("adb_cmd", "device_state", "send_telegram", "send_second_bot", "translate",
-           "translator",
+           "translator", "get_second_bot_updates", "fetch_updates",
            "send_telegram_curl",
            "get_telegram_updates", "phone_tick", "SCRIPT_DIR", "STATE_DIR",
            "STATE_FILE", "time")
@@ -60,6 +60,8 @@ class FakePhone:
         self.empty_uri = None      # this URI prints nothing, like a provider error
         self.commands = []
         self.sent_box = []
+        self.props = {}            # getprop overrides
+        self.registry = None       # dumpsys telephony.registry override
 
     def add_sms(self, _id, body, date=None, address="+447700900999", sub_id=None):
         self.now_ms += 1000
@@ -118,14 +120,18 @@ class FakePhone:
                 return "0\n"
             raise AssertionError(f"unexpected su command {argv}")
         if args[:2] == ["shell", "getprop"]:
-            return {"sys.boot_completed": "1" if self.booted else "",
-                    "ro.product.model": "Pixel 6a", "gsm.operator.alpha": "EE,",
-                    "gsm.network.type": "LTE,Unknown"}.get(args[2], "") + "\n"
+            props = {"sys.boot_completed": "1" if self.booted else "",
+                     "ro.product.model": "Pixel 6a", "gsm.operator.alpha": "EE,",
+                     "gsm.network.type": "LTE,Unknown"}
+            props.update(self.props)
+            return props.get(args[2], "") + "\n"
         if args[:2] == ["shell", "date"]:
             return f"{self.now_ms // 1000}\n"
         if args[:3] == ["shell", "dumpsys", "battery"]:
             return "  level: 80\n"
         if args[:3] == ["shell", "dumpsys", "telephony.registry"]:
+            if self.registry is not None:
+                return self.registry
             return ("mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-75 "
                     "rsrp=-97 rsrq=-11 level=3, mNr=CellSignalStrengthNr:{ ssRsrp = 2147483647 },"
                     "primary=CellSignalStrengthLte}\n")
@@ -166,6 +172,7 @@ class Base(unittest.TestCase):
         self.translation = "перевод"
         sp.translate = self.fake_translate
         sp.translations.clear()
+        sp.second_poll_failures = 0
         sp.send_telegram_curl = self.curl.append
         self.clock = sp.time = FakeTime()
         self.handlers = list(sp.logger.handlers)
@@ -435,6 +442,72 @@ class SecondBot(Base):
         del sp.CONFIG["SECOND_BOT_TRANSLATE_FROM"]
         ORIGINALS["translate"]("hola")
         self.assertIn("already in Russian", calls[-1]["system"])
+
+    def second_cmd(self, text, age=0, chat=42):
+        update = {"update_id": 1, "message": {"text": text, "chat": {"id": chat},
+                                              "date": int(sp.time.time()) - age}}
+        sp.get_second_bot_updates = lambda: [update]
+        sp.process_second_bot_commands()
+
+    def dual_sim(self):
+        self.p.siminfo = [{"_id": 3, "sim_id": 0, "number": None},
+                          {"_id": 4, "sim_id": 1, "number": None},
+                          {"_id": 1, "sim_id": -1, "number": None}]
+        self.p.props = {"gsm.operator.alpha": "beeline,T-Mobile", "gsm.network.type": "LTE,LTE",
+                        "gsm.operator.isroaming": "true,false"}
+
+        def lte(rsrp):
+            return ("    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-75 "
+                    f"rsrp={rsrp} rsrq=-11 level=3, primary=CellSignalStrengthLte}}\n")
+        self.p.registry = "  Phone Id=0\n" + lte(-110) + "  Phone Id=1\n" + lte(-90)
+
+    def test_second_status_is_about_its_sim(self):
+        self.dual_sim()
+        self.second_cmd("/status")
+        r = self.second[-1]
+        self.assertIn("Status: Cellfie", r)
+        self.assertIn("SIM 1: beeline, LTE, roaming (-110 dBm, weak)", r)
+        self.assertNotIn("T-Mobile", r)
+        self.assertEqual(self.sent, [], "nothing goes to the main bot")
+
+    def test_second_status_without_its_sim(self):
+        self.p.siminfo = [{"_id": 3, "sim_id": -1, "number": None}]
+        self.second_cmd("/status")
+        self.assertIn("Cellfie SIM: not in the phone", self.second[-1])
+
+    def test_second_inbox_shows_only_its_sim_translated(self):
+        sp.CONFIG["TRANSLATE"] = True
+        self.p.add_sms(1, "gamarjoba", sub_id=3)
+        self.p.add_sms(2, "russian sms", sub_id=4)
+        self.second_cmd("/inbox")
+        r = self.second[-1]
+        self.assertIn("Last 1 SMS", r)
+        self.assertIn("gamarjoba\n\U0001f310 перевод", r)
+        self.assertNotIn("russian sms", r)
+        self.assertEqual(sp.translations, {}, "the inbox does not fill the forwarding cache")
+
+    def test_second_bot_ignores_other_chats_and_stale_commands(self):
+        self.second_cmd("/status", chat=777)
+        self.assertEqual(self.second, [])
+        self.second_cmd("/status", age=3600)
+        self.assertIn("Ignored /status", self.second[-1])
+        self.second_cmd("/sms +995555000000 hi")
+        self.assertIn("Unknown command: /sms", self.second[-1])
+        self.assertEqual(self.p.sent_box, [])
+
+    def test_second_bot_poll_failures_alert_once_in_the_main_bot(self):
+        sp.get_second_bot_updates = ORIGINALS["get_second_bot_updates"]
+
+        def down(token, offset, timeout):
+            raise sp.TelegramError("HTTP 409 Conflict")
+        sp.fetch_updates = down
+        for _ in range(sp.TELEGRAM_FAIL_THRESHOLD + 3):
+            sp.process_second_bot_commands()
+        alerts = [m for m in self.sent if "Cellfie bot cannot receive commands" in m]
+        self.assertEqual(len(alerts), 1, self.sent)
+        sp.fetch_updates = lambda token, offset, timeout: []
+        sp.process_second_bot_commands()
+        self.assertIn("Cellfie bot receives commands again", self.sent[-1])
 
     def test_retry_does_not_translate_twice(self):
         sp.CONFIG["TRANSLATE"] = True

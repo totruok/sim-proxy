@@ -33,6 +33,8 @@ logger = logging.getLogger("sim-proxy")
 start_time = time.time()
 telegram_update_offset = 0
 telegram_poll_failures = 0
+second_update_offset = 0       # the same for the second bot, if any
+second_poll_failures = 0
 
 # Where forwarding has got to, per kind: {"sms": {"last_id": .., "last_date": ..}}
 STATE = {}
@@ -659,21 +661,23 @@ def translation_for(record):
     """The translation line for an SMS, None when there is nothing to add.
     Never raises: a failed translation must not hold back forwarding."""
     row_id = record.get("_id")
-    if row_id in translations:
-        return translations[row_id]
-    body = clean(record.get("body")).strip()
-    line = None
-    if body:
-        try:
-            result = translate(body)
-            if result and result != body:
-                line = result
-        except Exception as e:
-            reason = translation_error_text(e)
-            logger.warning("Translating sms #%s failed: %s", row_id, reason)
-            line = f"(translation failed: {reason})"
-    translations[row_id] = line
-    return line
+    if row_id not in translations:
+        translations[row_id] = translation_line(clean(record.get("body")), row_id)
+    return translations[row_id]
+
+
+def translation_line(body, row_id=None):
+    """The translation of an SMS text, None when it needs none. Never raises."""
+    body = body.strip()
+    if not body:
+        return None
+    try:
+        result = translate(body)
+    except Exception as e:
+        reason = translation_error_text(e)
+        logger.warning("Translating sms #%s failed: %s", row_id, reason)
+        return f"(translation failed: {reason})"
+    return result if result and result != body else None
 
 
 def forward(kind, record):
@@ -732,28 +736,29 @@ def flush_notices():
 TELEGRAM_FAIL_THRESHOLD = 5
 
 
+def fetch_updates(token, offset, timeout):
+    url = (f"https://api.telegram.org/bot{token}/getUpdates"
+           f"?offset={offset}&timeout={timeout}&allowed_updates=%5B%22message%22%5D")
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=timeout + 10) as resp:
+        data = json.loads(resp.read())
+    if not data.get("ok"):
+        # API-level rejection (e.g. bad token): count it as a failure.
+        raise RuntimeError(data.get("description", "getUpdates returned ok=false"))
+    return data.get("result", [])
+
+
 def get_telegram_updates(timeout=0):
     """New updates, or None if Telegram could not be reached."""
     global telegram_update_offset, telegram_poll_failures
-    url = (
-        f"https://api.telegram.org/bot{CONFIG['TELEGRAM_BOT_TOKEN']}/getUpdates"
-        f"?offset={telegram_update_offset}&timeout={timeout}"
-        f"&allowed_updates=%5B%22message%22%5D"
-    )
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=timeout + 10) as resp:
-            data = json.loads(resp.read())
-        if not data.get("ok"):
-            # API-level rejection (e.g. bad token): count it as a failure.
-            raise RuntimeError(data.get("description", "getUpdates returned ok=false"))
+        updates = fetch_updates(CONFIG["TELEGRAM_BOT_TOKEN"], telegram_update_offset, timeout)
         if telegram_poll_failures >= TELEGRAM_FAIL_THRESHOLD:
             telegram_send_safe(
                 "✅ sim-proxy: Telegram connection restored "
                 f"(after {telegram_poll_failures} failed polls)"
             )
         telegram_poll_failures = 0
-        updates = data.get("result", [])
         if updates:
             telegram_update_offset = updates[-1]["update_id"] + 1
         return updates
@@ -790,24 +795,68 @@ def process_commands(timeout=0):
     updates = get_telegram_updates(timeout=timeout)
     if updates is None:
         return False
+    run_commands(updates, CONFIG["TELEGRAM_CHAT_ID"], handle_command, telegram_send_safe)
+    return True
+
+
+def get_second_bot_updates():
+    """New updates of the second bot, or None. A short poll: the loop waits
+    on the main bot's long poll, so a command here is seen within a poll."""
+    global second_update_offset, second_poll_failures
+    try:
+        updates = fetch_updates(CONFIG["SECOND_BOT_TOKEN"], second_update_offset, 0)
+    except Exception as e:
+        second_poll_failures += 1
+        if second_poll_failures == TELEGRAM_FAIL_THRESHOLD:
+            logger.error("Second bot getUpdates failing (%d in a row), its commands "
+                         "unavailable: %s", second_poll_failures, e)
+            queue_notice(f"\U0001f6a8 The {CONFIG['SECOND_BOT_LABEL']} bot cannot receive "
+                         f"commands ({second_poll_failures} checks in a row): {e}. "
+                         "SMS forwarding goes on.")
+        else:
+            logger.debug("Second bot getUpdates failed (%d in a row): %s",
+                         second_poll_failures, e)
+        return None
+    if second_poll_failures >= TELEGRAM_FAIL_THRESHOLD:
+        queue_notice(f"\u2705 The {CONFIG['SECOND_BOT_LABEL']} bot receives commands again")
+    second_poll_failures = 0
+    if updates:
+        second_update_offset = updates[-1]["update_id"] + 1
+    return updates
+
+
+def process_second_bot_commands():
+    if not CONFIG.get("SECOND_BOT_TOKEN"):
+        return
+    updates = get_second_bot_updates()
+    if updates:
+        run_commands(updates, CONFIG["SECOND_BOT_CHAT_ID"], handle_second_command,
+                     second_send_safe)
+
+
+def parse_command(update, chat_id):
+    """(cmd, args, sent_at) for a command from chat_id, otherwise None."""
+    message = update.get("message") or {}
+    text = message.get("text", "")
+    if str(message.get("chat", {}).get("id", "")) != chat_id or not text.startswith("/"):
+        return None
+    parts = text.split(maxsplit=1)
+    return (parts[0].split("@")[0].lower(), parts[1] if len(parts) > 1 else "",
+            message.get("date", 0))
+
+
+def run_commands(updates, chat_id, handle, reply):
     for update in updates:
-        message = update.get("message") or {}
-        text = message.get("text", "")
-        chat_id = str(message.get("chat", {}).get("id", ""))
-        if chat_id != CONFIG["TELEGRAM_CHAT_ID"]:
+        parsed = parse_command(update, chat_id)
+        if not parsed:
             continue
-        if not text.startswith("/"):
-            continue
-        parts = text.split(maxsplit=1)
-        cmd = parts[0].split("@")[0].lower()
-        args = parts[1] if len(parts) > 1 else ""
-        sent_at = message.get("date", 0)
+        cmd, args, sent_at = parsed
         if time.time() - sent_at > STALE_COMMAND_SECONDS:
             # Telegram keeps undelivered updates for 24 h: this one waited
             # while sim-proxy was down or could not reach Telegram. Running it
             # now could be wrong.
             logger.info("Ignoring stale command %s sent at %s", cmd, sent_at)
-            telegram_send_safe(
+            reply(
                 f"\u23ed Ignored {cmd} sent at {format_time(sent_at * 1000)}: it "
                 "reached sim-proxy late (it was down or could not reach "
                 "Telegram). Send it again if you still need it."
@@ -815,11 +864,10 @@ def process_commands(timeout=0):
             continue
         logger.info("Command: %s %s", cmd, args)
         try:
-            handle_command(cmd, args)
+            handle(cmd, args)
         except Exception as e:
             logger.warning("Command %s failed: %s", cmd, e, exc_info=True)
-            telegram_send_safe(f"❌ {cmd} failed: {e}")
-    return True
+            reply(f"❌ {cmd} failed: {e}")
 
 
 def handle_command(cmd, args):
@@ -905,12 +953,17 @@ def get_battery():
     return m.group(1) if m else "?"
 
 
-def get_signal():
-    """Signal of the network in use as "-95 dBm, good", or None."""
+def get_signal(slot=None):
+    """Signal of the network in use as "-95 dBm, good", or None. With a slot,
+    that of the SIM in that slot of a dual-SIM phone."""
     try:
         reg = adb_cmd(["shell", "dumpsys", "telephony.registry"], quiet=True)
     except PhoneError:
         return None
+    if slot is not None:
+        section = re.search(rf"Phone Id={int(slot)}\b(.*?)(?=Phone Id=\d|\Z)", reg, re.DOTALL)
+        if section:
+            reg = section.group(1)
     m = re.search(r"primary=CellSignalStrength(\w+)", reg)
     if not m:
         return None
@@ -994,11 +1047,11 @@ PHONE_NUMBER_RE = re.compile(r"^\+?\d{3,15}$")
 USSD_CODE_RE = re.compile(r"^[*#][0-9*#]{0,38}#$")
 
 
-def require_phone():
+def require_phone(reply=None):
     state = device_state()
     if state == "device":
         return True
-    send_telegram(f"⚠️ Phone not available: {describe_state(state)}")
+    (reply or send_telegram)(f"⚠️ Phone not available: {describe_state(state)}")
     return False
 
 
@@ -1140,8 +1193,8 @@ def list_count(args):
     return max(1, min(n, MAX_LIST_ITEMS))
 
 
-def latest(uri, n):
-    rows = query_numbers(uri, ["_id", "date"])
+def latest(uri, n, where=None):
+    rows = query_numbers(uri, ["_id", "date"], where)
     return sorted(rows, key=lambda r: (r[1], r[0]), reverse=True)[:n]
 
 
@@ -1196,6 +1249,106 @@ def handle_help():
         f"/calls [N] - last N calls (default 5, up to {MAX_LIST_ITEMS})\n"
         "/ussd *100# - USSD request\n"
         "/reboot - reboot the phone"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Second bot commands: about its own SIM only
+# ---------------------------------------------------------------------------
+
+SIMINFO_URI = "content://telephony/siminfo"
+
+
+def send_second_long(text):
+    for chunk in split_message(text):
+        send_second_bot(chunk)
+
+
+def second_send_safe(text):
+    try:
+        send_second_long(text)
+    except TelegramError as e:
+        logger.warning("Second bot reply not sent: %s", e)
+
+
+def sub_ids_where(column):
+    """SQL for "column is one of the second bot's SIM ids"."""
+    return " OR ".join(f"{column}={int(s)}" for s in sorted(CONFIG["SECOND_BOT_SUB_IDS"], key=int))
+
+
+def slot_prop(name, slot):
+    """A per-SIM property ("beeline,T-Mobile") for one slot."""
+    values = getprop(name).split(",")
+    return values[slot].strip() if 0 <= slot < len(values) else ""
+
+
+def handle_second_command(cmd, args):
+    handlers = {
+        "/status": lambda: handle_second_status(),
+        "/inbox": lambda: handle_second_inbox(args),
+        "/help": lambda: handle_second_help(),
+        "/start": lambda: handle_second_help(),
+    }
+    handler = handlers.get(cmd)
+    if handler:
+        handler()
+    else:
+        second_send_safe(f"Unknown command: {cmd}\nSee /help")
+
+
+def handle_second_status():
+    if not require_phone(second_send_safe):
+        return
+    label = CONFIG["SECOND_BOT_LABEL"]
+    lines = [f"\U0001f4ca Status: {label}",
+             f"\U0001f4f1 Device: {getprop('ro.product.model') or 'unknown'}",
+             f"\U0001f50b Battery: {get_battery()}%"]
+    slots = []
+    if CONFIG["SECOND_BOT_SUB_IDS"]:
+        rows = query_numbers(SIMINFO_URI, ["_id", "sim_id"], sub_ids_where("_id"))
+        slots = [slot for _, slot in rows if slot >= 0]
+    if not slots:
+        lines.append(f"\U0001f4f6 {label} SIM: not in the phone")
+    for slot in slots:
+        details = [slot_prop("gsm.operator.alpha", slot) or "no network",
+                   slot_prop("gsm.network.type", slot)]
+        if slot_prop("gsm.operator.isroaming", slot) == "true":
+            details.append("roaming")
+        signal = get_signal(slot)
+        lines.append(f"\U0001f4f6 SIM {slot + 1}: " + ", ".join(d for d in details if d)
+                     + (f" ({signal})" if signal else ""))
+    lines.append(f"\u23f1 sim-proxy running for: {format_duration(time.time() - start_time)}")
+    send_second_long("\n".join(lines))
+
+
+def handle_second_inbox(args):
+    if not require_phone(second_send_safe):
+        return
+    if not CONFIG["SECOND_BOT_SUB_IDS"]:
+        second_send_safe("No SIM is set for this bot (SECOND_BOT_SUB_IDS)")
+        return
+    found = latest(SMS_URI, list_count(args), sub_ids_where("sub_id"))
+    rows = [r for r in (get_sms(i) for i, _ in found) if r]
+    if not rows:
+        second_send_safe("Inbox is empty")
+        return
+    lines = [f"\U0001f4e9 Last {len(rows)} SMS:"]
+    for r in rows:
+        body = clean(r["body"])
+        lines.append(f"\n{clean(r['address']) or 'unknown sender'} "
+                     f"({format_time(r['date'])}):\n{body}")
+        translation = translation_line(body, r["_id"]) if CONFIG.get("TRANSLATE") else None
+        if translation:
+            lines.append(f"\U0001f310 {translation}")
+    send_second_long("\n".join(lines))
+
+
+def handle_second_help():
+    second_send_safe(
+        f"\U0001f4cb Commands for {CONFIG['SECOND_BOT_LABEL']}:\n"
+        "/status - network and signal of this SIM\n"
+        f"/inbox [N] - last N SMS of this SIM (default 5, up to {MAX_LIST_ITEMS})\n"
+        "Sending SMS, USSD, the call log and reboot are in the main bot."
     )
 
 
@@ -1414,6 +1567,7 @@ def main_loop():
             if not process_commands(timeout=timeout):
                 # Telegram failed, possibly instantly: pause instead of spinning.
                 time.sleep(max(1.0, min(interval, next_poll - time.monotonic())))
+            process_second_bot_commands()
             flush_notices()
             tick_if_due()
         except Exception as e:
